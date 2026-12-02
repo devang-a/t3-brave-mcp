@@ -13,7 +13,15 @@ const token = 'runtime-test-'.repeat(6);
 const bridge = await createBridge({ token, port: 0 });
 const stateDirectory = await mkdtemp(join(tmpdir(), 't3-brave-mcp-state-'));
 const profile = await mkdtemp(join(tmpdir(), 't3-brave-test-'));
-const server = http.createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.end('<!doctype html><title>Brave bridge test</title><h1>Shared test page</h1><input aria-label="Name"><button onclick="document.querySelector(\'h1\').textContent=document.querySelector(\'input\').value">Apply</button>'); });
+const server = http.createServer((req, res) => {
+  res.setHeader('Content-Type', 'text/html');
+  if (req.url === '/coop') {
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.end('<!doctype html><title>COOP Isolated Page</title><h1>COOP swap survived</h1>');
+    return;
+  }
+  res.end('<!doctype html><title>Brave bridge test</title><h1>Shared test page</h1><input aria-label="Name"><button onclick="document.querySelector(\'h1\').textContent=document.querySelector(\'input\').value">Apply</button>');
+});
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 let original, attached, mcpClient;
 try {
@@ -95,6 +103,19 @@ try {
   assert.match(JSON.stringify(evaluated.content), /Brave bridge test/);
   const captured = await call('browser_take_screenshot', { type: 'png', scale: 'css' });
   assert.ok(captured.content.some(c => c.type === 'image'), 'MCP screenshot did not return an image');
+
+  // Verify cross-origin COOP (Cross-Origin-Opener-Policy: same-origin) navigation stays attached
+  // with the SAME targetId and recovers seamlessly for subsequent MCP snapshots.
+  const coopUrl = `http://localhost:${server.address().port}/coop`;
+  await mcpClient.callTool({ name: 'browser_navigate', arguments: { url: coopUrl } });
+  const afterCoop = await call('browser_snapshot');
+  assert.match(JSON.stringify(afterCoop.content), /COOP swap survived/);
+  const statusAfterCoop = JSON.parse((await call('browser_backend')).content[0].text);
+  assert.equal(statusAfterCoop.attachedTargets.length, 1);
+  assert.equal(statusAfterCoop.attachedTargets[0].targetId, targets[0].id);
+  console.log('PASS: cross-origin COOP navigation preserved targetId and recovered MCP snapshot automatically.');
+
+  await call('browser_navigate', { url: `http://127.0.0.1:${server.address().port}/` });
   await call('browser_backend', { backend: 'preview' });
   const blocked = await mcpClient.callTool({ name: 'browser_snapshot', arguments: {} });
   assert.equal(blocked.isError, true); assert.match(JSON.stringify(blocked.content), /preview_\*/);

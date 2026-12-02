@@ -269,3 +269,182 @@ test('POST /tabs/open and /tabs/close enforce auth/origin and forward to extensi
   const closeRes = await closePromise;
   assert.equal(closeRes.status, 403);
 });
+
+test('bridge.targetReset with reattached:true closes target relay with 1012, keeps target listed, and surfaces lastReattach', async t => {
+  const { extension, page, base } = await attached(t);
+  const closed = once(page, 'close');
+  extension.send(JSON.stringify({
+    method: 'bridge.targetReset',
+    params: { targetId: 'selected-target', reason: 'Tab reattached after navigation or renderer swap', reattached: true },
+  }));
+  const [code] = await closed;
+  assert.equal(code, 1012);
+  const st = await (await fetch(`${base}/status`, { headers: { Authorization: `Bearer ${token}` } })).json();
+  assert.equal(st.targets.length, 1);
+  assert.equal(st.targets[0].targetId, 'selected-target');
+  assert.equal(st.lastReattach?.targetId, 'selected-target');
+});
+
+test('HTTP /tabs/open waits through brief reconnectGrace and succeeds once extension reconnects', async t => {
+  const { extension, base, connect } = await attached(t, { reconnectGrace: 1000 });
+  extension.close();
+  await tick(20);
+  const during = await (await fetch(`${base}/status`, { headers: { Authorization: `Bearer ${token}` } })).json();
+  assert.equal(during.connected, false);
+  assert.equal(during.reconnecting, true);
+
+  const openPromise = fetch(`${base}/tabs/open`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://app.example.com/' }),
+  });
+
+  await tick(40);
+  const ext2 = await connect(`/extension?token=${token}`, { origin: EXT_ORIGIN });
+  const nextExt2 = inbox(ext2);
+  ext2.send(JSON.stringify({ method: 'bridge.targets', params: { targets: [{ targetId: 'selected-target', tabId: 1, type: 'page', title: 'Selected', url: 'https://example.com/' }] } }));
+
+  const cmd = await nextExt2();
+  assert.equal(cmd.method, 'bridge.openTab');
+  ext2.send(JSON.stringify({ id: cmd.id, result: { targetId: 'reconn-1', tabId: 9, url: cmd.params.url, reused: false, agentOpened: true } }));
+
+  const openRes = await openPromise;
+  assert.equal(openRes.status, 200);
+  assert.equal((await openRes.json()).targetId, 'reconn-1');
+  ext2.close();
+});
+
+test('Emulation.setFocusEmulationEnabled forwards enabled:true and suppresses enabled:false while peer client is attached', async t => {
+  const { extension, nextExtension, page, nextPage, base } = await attached(t);
+  const second = new WebSocket(`${base.replace('http:', 'ws:')}/devtools/page/selected-target?token=${token}`);
+  const nextSecond = inbox(second);
+  await once(second, 'open');
+  page.send(JSON.stringify({ id: 1, method: 'Target.setAutoAttach' }));
+  await nextPage(); const s1 = (await nextPage()).params.sessionId;
+  second.send(JSON.stringify({ id: 1, method: 'Target.setAutoAttach' }));
+  await nextSecond(); const s2 = (await nextSecond()).params.sessionId;
+
+  page.send(JSON.stringify({ id: 2, sessionId: s1, method: 'Emulation.setFocusEmulationEnabled', params: { enabled: true } }));
+  const cmd = await nextExtension();
+  assert.equal(cmd.params.method, 'Emulation.setFocusEmulationEnabled');
+  assert.deepEqual(cmd.params.params, { enabled: true });
+  extension.send(JSON.stringify({ id: cmd.id, result: {} }));
+  assert.equal((await nextPage()).id, 2);
+
+  // While peer client (page) is still connected, second disabling focus emulation must NOT reach extension.
+  let disableForwarded = false;
+  const watchDisable = nextExtension().then(() => { disableForwarded = true; });
+  second.send(JSON.stringify({ id: 3, sessionId: s2, method: 'Emulation.setFocusEmulationEnabled', params: { enabled: false } }));
+  assert.equal((await nextSecond()).id, 3);
+  await tick(30);
+  assert.equal(disableForwarded, false);
+  second.close();
+  void watchDisable;
+});
+
+test('second client pipelining Page.getFrameTree + Runtime.enable receives frame tree before cached execution contexts', async t => {
+  const { extension, nextExtension, page, nextPage, base } = await attached(t);
+  page.send(JSON.stringify({ id: 1, method: 'Target.setAutoAttach' }));
+  await nextPage(); const s1 = (await nextPage()).params.sessionId;
+  page.send(JSON.stringify({ id: 2, sessionId: s1, method: 'Runtime.enable' }));
+  const d1 = await nextExtension();
+  extension.send(JSON.stringify({ id: d1.id, result: {} }));
+  const e1 = await nextExtension();
+  extension.send(JSON.stringify({ method: 'bridge.event', params: { targetId: 'selected-target', method: 'Runtime.executionContextCreated', params: { context: { id: 1, name: '' } } } }));
+  extension.send(JSON.stringify({ id: e1.id, result: {} }));
+  await nextPage(); await nextPage();
+
+  const second = new WebSocket(`${base.replace('http:', 'ws:')}/devtools/page/selected-target?token=${token}`);
+  const received = [];
+  second.on('message', data => received.push(JSON.parse(String(data))));
+  await once(second, 'open');
+  second.send(JSON.stringify({ id: 1, method: 'Target.setAutoAttach' }));
+  await tick(20);
+  const s2 = received.find(m => m.method === 'Target.attachedToTarget').params.sessionId;
+  received.length = 0;
+
+  // Pipeline Page.getFrameTree then Runtime.enable immediately (just like Playwright connectOverCDP).
+  second.send(JSON.stringify({ id: 10, sessionId: s2, method: 'Page.getFrameTree' }));
+  second.send(JSON.stringify({ id: 11, sessionId: s2, method: 'Runtime.enable' }));
+
+  const ftCmd = await nextExtension();
+  assert.equal(ftCmd.params.method, 'Page.getFrameTree');
+  // Hold Page.getFrameTree briefly — Runtime.enable MUST NOT replay contexts yet!
+  await tick(25);
+  assert.equal(received.length, 0);
+
+  extension.send(JSON.stringify({ id: ftCmd.id, result: { frameTree: { frame: { id: 'f1' } } } }));
+  await tick(25);
+  const ftIdx = received.findIndex(m => m.id === 10);
+  const ctxIdx = received.findIndex(m => m.method === 'Runtime.executionContextCreated');
+  assert.ok(ftIdx >= 0, 'expected Page.getFrameTree reply');
+  assert.ok(ctxIdx > ftIdx, `expected executionContextCreated after Page.getFrameTree, got order: ${JSON.stringify(received)}`);
+  second.close();
+});
+
+test('0-tab extension disconnect still activates reconnectGrace so /tabs/open succeeds across brief SW restart', async t => {
+  const { base, connect } = await setup(t, { reconnectGrace: 1000 });
+  const ext1 = await connect(`/extension?token=${token}`, { origin: EXT_ORIGIN });
+  ext1.send(JSON.stringify({ method: 'bridge.targets', params: { targets: [] } }));
+  await tick(15);
+  ext1.close();
+  await tick(20);
+  const during = await (await fetch(`${base}/status`, { headers: { Authorization: `Bearer ${token}` } })).json();
+  assert.equal(during.connected, false);
+  assert.equal(during.reconnecting, true);
+
+  const openPromise = fetch(`${base}/tabs/open`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://app.example.com/' }),
+  });
+  await tick(30);
+  const ext2 = await connect(`/extension?token=${token}`, { origin: EXT_ORIGIN });
+  const nextExt2 = inbox(ext2);
+  ext2.send(JSON.stringify({ method: 'bridge.targets', params: { targets: [] } }));
+  const cmd = await nextExt2();
+  assert.equal(cmd.method, 'bridge.openTab');
+  ext2.send(JSON.stringify({ id: cmd.id, result: { targetId: 'opened-0', tabId: 5, url: cmd.params.url, reused: false, agentOpened: true } }));
+  const res = await openPromise;
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).targetId, 'opened-0');
+  ext2.close();
+});
+
+test('stale in-flight Runtime.enable completing after bridge.targetReset does not poison runtimeEnabledTargets', async t => {
+  const { extension, nextExtension, page, nextPage, base } = await attached(t);
+  page.send(JSON.stringify({ id: 1, method: 'Target.setAutoAttach' }));
+  await nextPage(); const s1 = (await nextPage()).params.sessionId;
+
+  page.send(JSON.stringify({ id: 2, sessionId: s1, method: 'Runtime.enable' }));
+  const disableCmd = await nextExtension();
+  assert.equal(disableCmd.params.method, 'Runtime.disable');
+  extension.send(JSON.stringify({ id: disableCmd.id, result: {} }));
+  const enableCmd = await nextExtension();
+  assert.equal(enableCmd.params.method, 'Runtime.enable');
+
+  // Target resets while Runtime.enable is still in flight!
+  const closed = once(page, 'close');
+  extension.send(JSON.stringify({ method: 'bridge.targetReset', params: { targetId: 'selected-target', reattached: true, reason: 'swap' } }));
+  await closed;
+
+  // Stale Runtime.enable reply arrives late.
+  extension.send(JSON.stringify({ id: enableCmd.id, result: {} }));
+  await tick(20);
+
+  // Fresh client connects: MUST actually issue Runtime.disable + Runtime.enable to Chrome, NOT hit stale cache!
+  const fresh = new WebSocket(`${base.replace('http:', 'ws:')}/devtools/page/selected-target?token=${token}`);
+  const nextFresh = inbox(fresh);
+  await once(fresh, 'open');
+  fresh.send(JSON.stringify({ id: 1, method: 'Target.setAutoAttach' }));
+  await nextFresh(); const s2 = (await nextFresh()).params.sessionId;
+  fresh.send(JSON.stringify({ id: 2, sessionId: s2, method: 'Runtime.enable' }));
+  const freshCmd = await nextExtension();
+  assert.equal(freshCmd.params.method, 'Runtime.disable');
+  extension.send(JSON.stringify({ id: freshCmd.id, result: {} }));
+  const freshEnable = await nextExtension();
+  assert.equal(freshEnable.params.method, 'Runtime.enable');
+  extension.send(JSON.stringify({ id: freshEnable.id, result: {} }));
+  assert.equal((await nextFresh()).id, 2);
+  fresh.close();
+});

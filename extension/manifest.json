@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "T3 Brave Bridge",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Hands-free allowlisted browser automation plus one-click tab handoff for local MCP agents.",
   "permissions": ["debugger", "activeTab", "tabs", "storage", "alarms"],
   "host_permissions": ["http://127.0.0.1/*"],

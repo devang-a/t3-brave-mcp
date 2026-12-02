@@ -46,13 +46,35 @@ export async function createBridge({
   const contextsByTarget = new Map();
   const runtimeEnabledTargets = new Set();
   const runtimeEnableInFlight = new Map();
+  const extensionReadyWaiters = new Set();
   let extension;
   let extensionAllowlist = [];
   let heartbeatTimer;
   let graceTimer;
   let lastDisconnect;
   let lastDetach;
+  let lastReattach;
   let sequence = 0;
+
+  const resolveExtensionReady = () => {
+    for (const waiter of extensionReadyWaiters) { clearTimeout(waiter.timer); waiter.resolve(); }
+    extensionReadyWaiters.clear();
+  };
+  const rejectExtensionReady = message => {
+    for (const waiter of extensionReadyWaiters) { clearTimeout(waiter.timer); waiter.reject(new Error(message)); }
+    extensionReadyWaiters.clear();
+  };
+  const waitForExtensionReconnect = maxMs => new Promise((resolve, reject) => {
+    if (extension?.readyState === WebSocket.OPEN) return resolve();
+    if (!graceTimer || maxMs <= 0) return reject(new Error('Brave extension is not connected'));
+    const waiter = { resolve, reject, timer: null };
+    waiter.timer = setTimeout(() => {
+      extensionReadyWaiters.delete(waiter);
+      reject(new Error('Brave extension is not connected'));
+    }, maxMs);
+    waiter.timer.unref?.();
+    extensionReadyWaiters.add(waiter);
+  });
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD });
   const validToken = value => {
@@ -62,9 +84,13 @@ export async function createBridge({
   const authenticate = (req, url) => validToken(req.headers.authorization?.replace(/^Bearer /, '') ?? url.searchParams.get('token'));
   const send = (socket, value) => { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(value)); };
 
-  const clearPending = message => {
-    for (const { reject, timer } of pending.values()) { clearTimeout(timer); reject(new Error(message)); }
-    pending.clear();
+  const clearPending = (message, onlySocket) => {
+    for (const [id, entry] of pending.entries()) {
+      if (onlySocket && entry.ws !== onlySocket) continue;
+      clearTimeout(entry.timer);
+      pending.delete(id);
+      entry.reject(new Error(message));
+    }
   };
   const clearRuntimeState = targetId => {
     if (targetId === undefined) {
@@ -78,6 +104,7 @@ export async function createBridge({
     }
   };
   const closeTargetClients = (targetId, code, reason) => {
+    for (const relay of relays.get(targetId) ?? []) relay.close?.();
     for (const client of clients.get(targetId) ?? []) client.close(code, reason);
     clients.delete(targetId);
     relays.delete(targetId);
@@ -86,6 +113,7 @@ export async function createBridge({
   const handleExtensionDisconnect = (code, reason) => {
     clearInterval(heartbeatTimer); heartbeatTimer = undefined;
     clearPending('Brave extension disconnected');
+    for (const group of relays.values()) for (const relay of group) relay.close?.();
     for (const group of clients.values()) for (const socket of group) socket.close(1011, 'Brave extension disconnected');
     clients.clear();
     relays.clear();
@@ -93,38 +121,53 @@ export async function createBridge({
     lastDisconnect = { at: new Date().toISOString(), code, reason };
     log('extension.disconnected', { code, reason, preservedTargets: reconnectGrace > 0 ? targets.size : 0 });
     clearTimeout(graceTimer); graceTimer = undefined;
-    if (reconnectGrace > 0 && targets.size > 0) {
+    if (reconnectGrace > 0) {
       graceTimer = setTimeout(() => {
         graceTimer = undefined;
-        if (extension?.readyState !== WebSocket.OPEN && targets.size > 0) {
-          const expired = targets.size;
-          targets.clear();
-          log('targets.expired', { expired });
+        if (extension?.readyState !== WebSocket.OPEN) {
+          if (targets.size > 0) {
+            const expired = targets.size;
+            targets.clear();
+            log('targets.expired', { expired });
+          }
+          rejectExtensionReady('Brave extension is not connected');
         }
       }, reconnectGrace);
       graceTimer.unref?.();
     } else {
       targets.clear();
+      rejectExtensionReady('Brave extension is not connected');
     }
   };
 
   const timeoutFor = (method, params) => {
     if (commandTimeout !== undefined) return commandTimeout;
-    if (method === 'bridge.openTab' || method === 'Page.navigate' || method === 'Page.reload' || (method?.startsWith('Runtime.') && params?.awaitPromise)) return 60000;
+    if (method === 'bridge.openTab' || method === 'Page.navigate' || method === 'Page.reload') return 40000;
+    if (method?.startsWith('Runtime.') && params?.awaitPromise) return 30000;
     return 15000;
   };
-  const request = (method, params = {}) => new Promise((resolve, reject) => {
-    if (extension?.readyState !== WebSocket.OPEN) return reject(new Error('Brave extension is not connected'));
-    const id = ++sequence;
-    const ms = timeoutFor(params?.method ?? method, params?.params);
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      log('command.timeout', { method: params?.method ?? method, targetId: params?.targetId, timeoutMs: ms });
-      reject(new Error(`Brave command timed out: ${params?.method ?? method}`));
-    }, ms);
-    pending.set(id, { resolve, reject, timer });
-    send(extension, { id, method, params });
-  });
+  const request = async (method, params = {}) => {
+    if (extension?.readyState !== WebSocket.OPEN) {
+      if (graceTimer && reconnectGrace > 0) {
+        await waitForExtensionReconnect(Math.min(reconnectGrace, 4000));
+      } else {
+        throw new Error('Brave extension is not connected');
+      }
+    }
+    return new Promise((resolve, reject) => {
+      const activeExtension = extension;
+      if (activeExtension?.readyState !== WebSocket.OPEN) return reject(new Error('Brave extension is not connected'));
+      const id = ++sequence;
+      const ms = timeoutFor(params?.method ?? method, params?.params);
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        log('command.timeout', { method: params?.method ?? method, targetId: params?.targetId, timeoutMs: ms });
+        reject(new Error(`Brave command timed out: ${params?.method ?? method}`));
+      }, ms);
+      pending.set(id, { resolve, reject, timer, ws: activeExtension });
+      send(activeExtension, { id, method, params });
+    });
+  };
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -167,10 +210,12 @@ export async function createBridge({
     if (url.pathname === '/status') {
       return res.end(JSON.stringify({
         connected: extension?.readyState === WebSocket.OPEN,
+        ...(graceTimer ? { reconnecting: true } : {}),
         targets: [...targets.values()],
         ...(extensionAllowlist.length ? { allowlist: extensionAllowlist } : {}),
         ...(lastDisconnect ? { lastDisconnect } : {}),
         ...(lastDetach ? { lastDetach } : {}),
+        ...(lastReattach ? { lastReattach } : {}),
       }));
     }
     if (url.pathname === '/json' || url.pathname === '/json/list') {
@@ -206,8 +251,13 @@ export async function createBridge({
         extension = ws;
         clearTimeout(graceTimer); graceTimer = undefined;
         clearInterval(heartbeatTimer); heartbeatTimer = undefined;
+        if (extensionReadyWaiters.size > 0) {
+          const fallback = setTimeout(() => { if (extension === ws) resolveExtensionReady(); }, 100);
+          fallback.unref?.();
+        }
         if (previous && previous !== ws) {
           log('extension.replaced', {});
+          clearPending('Brave extension reconnected', previous);
           previous.close(1000, 'Replaced by newer extension connection');
         }
         ws.isAlive = true;
@@ -256,8 +306,14 @@ export async function createBridge({
           } else if (message.method === 'bridge.targetReset') {
             const resetId = message.params?.targetId;
             const reason = message.params?.reason ?? 'CDP payload too large';
-            log('target.reset', { targetId: resetId, reason });
-            if (typeof resetId === 'string') closeTargetClients(resetId, 1009, reason);
+            const reattached = Boolean(message.params?.reattached);
+            if (reattached) {
+              lastReattach = { at: new Date().toISOString(), targetId: resetId, reason };
+              log('tab.reattached', lastReattach);
+            } else {
+              log('target.reset', { targetId: resetId, reason });
+            }
+            if (typeof resetId === 'string') closeTargetClients(resetId, reattached ? 1012 : 1009, reason);
           } else if (message.method === 'bridge.targets') {
             clearTimeout(graceTimer); graceTimer = undefined;
             if (Array.isArray(message.params?.allowlist)) {
@@ -269,6 +325,7 @@ export async function createBridge({
               closeTargetClients(id, 1000, 'Tab detached');
             }
             targets.clear(); for (const [id, info] of next) targets.set(id, info);
+            resolveExtensionReady();
           } else if (message.method === 'bridge.event') {
             const { targetId: eventTargetId, method, params, sessionId } = message.params ?? {};
             if (targets.has(eventTargetId) && typeof method === 'string') {
@@ -296,6 +353,7 @@ export async function createBridge({
           title: () => targets.get(targetId)?.title ?? info.title ?? '',
           userAgent: () => info.userAgent ?? 'Mozilla/5.0 Chrome/156.0.0.0',
           setDownloadDirectory: () => {}, // Brave keeps downloads in its own configured directory.
+          focusEmulationDisableAllowed: () => (relays.get(targetId)?.size ?? 0) <= 1,
           send: (method, params, sessionId) => request('bridge.command', { targetId, method, params, ...(sessionId ? { sessionId } : {}) }),
           runtimeEnable: async (emitEvent) => {
             if (runtimeEnabledTargets.has(targetId)) {
@@ -311,12 +369,17 @@ export async function createBridge({
               inflight = (async () => {
                 if (isSoleClient) {
                   await request('bridge.command', { targetId, method: 'Runtime.disable', params: {} }).catch(() => undefined);
+                  if (runtimeEnableInFlight.get(targetId) !== inflight) return {};
                   contextsByTarget.get(targetId)?.clear();
                 }
                 const result = await request('bridge.command', { targetId, method: 'Runtime.enable', params: {} });
-                runtimeEnabledTargets.add(targetId);
+                if (runtimeEnableInFlight.get(targetId) === inflight) {
+                  runtimeEnabledTargets.add(targetId);
+                }
                 return result;
-              })().finally(() => { runtimeEnableInFlight.delete(targetId); });
+              })().finally(() => {
+                if (runtimeEnableInFlight.get(targetId) === inflight) runtimeEnableInFlight.delete(targetId);
+              });
               runtimeEnableInFlight.set(targetId, inflight);
               return inflight;
             }
@@ -337,6 +400,7 @@ export async function createBridge({
         if (!relays.has(targetId)) relays.set(targetId, new Set());
         relays.get(targetId).add(relay);
         ws.on('close', () => {
+          relay.close?.();
           clients.get(targetId)?.delete(ws);
           relays.get(targetId)?.delete(relay);
           if (!clients.get(targetId)?.size) { clients.delete(targetId); relays.delete(targetId); }
@@ -355,6 +419,7 @@ export async function createBridge({
     close: async () => {
       clearInterval(heartbeatTimer); heartbeatTimer = undefined;
       clearTimeout(graceTimer); graceTimer = undefined;
+      rejectExtensionReady('Bridge stopped');
       clearPending('Bridge stopped');
       for (const ws of wss.clients) ws.terminate();
       await new Promise(resolve => wss.close(resolve));

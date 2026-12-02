@@ -20,6 +20,7 @@ export class BackendController {
     this.connect = connect;
     this.pageWaitTimeoutMs = pageWaitTimeoutMs;
     this.sessionTargetId = undefined;
+    this.connectingContext = undefined;
   }
 
   async selection() {
@@ -166,9 +167,11 @@ export class BackendController {
       return {
         ...selection,
         ...(extensionConnected !== undefined ? { extensionConnected } : {}),
+        ...(bridge?.reconnecting ? { reconnecting: true } : {}),
         ...(bridge?.allowlist ? { allowlist: bridge.allowlist } : {}),
         ...(bridge?.lastDisconnect ? { lastDisconnect: bridge.lastDisconnect } : {}),
         ...(bridge?.lastDetach ? { lastDetach: bridge.lastDetach } : {}),
+        ...(bridge?.lastReattach ? { lastReattach: bridge.lastReattach } : {}),
         attachedTargets: targets.map(({ id, title, url, agentOpened }) => ({ targetId: id, title, url, ...(agentOpened ? { agentOpened: true } : {}) })),
         instructions,
       };
@@ -182,11 +185,22 @@ export class BackendController {
     }
   }
 
-  async connectionKey() {
+  async connectionKey({ waitForReconnectMs = 3000 } = {}) {
     const selection = await this.selection();
     if (selection.backend !== 'brave') throw new Error(previewInstructions);
-    const { targets, config } = await this.targets();
-    const target = selection.targetId ? targets.find(t => t.id === selection.targetId) : targets.length === 1 ? targets[0] : undefined;
+    const findTarget = list => (selection.targetId ? list.find(t => t.id === selection.targetId) : list.length === 1 ? list[0] : undefined);
+    let { targets, config } = await this.targets();
+    let target = findTarget(targets);
+    if (!target && waitForReconnectMs > 0) {
+      const deadline = Date.now() + waitForReconnectMs;
+      while (!target && Date.now() < deadline) {
+        const bridge = await this.bridgeStatus().catch(() => null);
+        if (!bridge?.reconnecting) break;
+        await new Promise(resolve => setTimeout(resolve, 150));
+        ({ targets, config } = await this.targets());
+        target = findTarget(targets);
+      }
+    }
     if (!target) {
       throw new Error(
         selection.targetId
@@ -205,27 +219,57 @@ export class BackendController {
     return { key: `${ws.href}|${config.token}`, endpoint: ws.href, token: config.token, targetId: target.id };
   }
 
+  isHealthy(expectedKey) {
+    if (!this.browser || (expectedKey && this.key !== expectedKey) || !this.browser.isConnected()) return false;
+    const existing = this.browser.contexts()[0];
+    return Boolean(existing && existing.pages().length === 1 && !existing.pages()[0].isClosed());
+  }
+
   async context(expectedKey) {
     const info = await this.connectionKey();
     if (expectedKey && expectedKey !== info.key) throw new Error('Browser selection changed; retry the browser tool.');
-    if (this.browser && this.key === info.key && this.browser.isConnected()) return this.browser.contexts()[0];
-    await this.disconnect();
-    this.browser = await this.connect(info.endpoint, { headers: { Authorization: `Bearer ${info.token}` }, timeout: 15000 });
-    this.key = info.key;
-    const deadline = Date.now() + this.pageWaitTimeoutMs;
-    let context = this.browser.contexts()[0];
-    while ((!context || context.pages().length !== 1) && Date.now() < deadline && this.browser?.isConnected()) {
-      await new Promise(resolve => setTimeout(resolve, 50));
-      context = this.browser?.contexts()[0];
+    if (this.isHealthy(info.key)) return this.browser.contexts()[0];
+    if (this.connectingContext && this.connectingContext.key === info.key) {
+      return this.connectingContext.promise;
     }
-    if (!context || context.pages().length !== 1) {
-      await this.disconnect();
-      throw new Error('Expected one explicitly shared Brave page.');
-    }
-    return context;
+    const promise = (async () => {
+      const oldBrowser = this.browser;
+      this.browser = undefined; this.key = undefined;
+      await oldBrowser?.close().catch(() => {});
+      if (this.connectingContext?.promise !== promise) {
+        throw new Error('Browser selection changed; retry the browser tool.');
+      }
+      const browser = await this.connect(info.endpoint, { headers: { Authorization: `Bearer ${info.token}` }, timeout: 15000 });
+      if (this.connectingContext?.promise !== promise) {
+        await browser?.close().catch(() => {});
+        throw new Error('Browser selection changed; retry the browser tool.');
+      }
+      this.browser = browser;
+      this.key = info.key;
+      const deadline = Date.now() + this.pageWaitTimeoutMs;
+      let context = browser.contexts()[0];
+      while ((!context || context.pages().length !== 1) && Date.now() < deadline && browser.isConnected() && this.browser === browser) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        context = browser.contexts()[0];
+      }
+      if (this.browser !== browser) {
+        await browser?.close().catch(() => {});
+        throw new Error('Browser selection changed; retry the browser tool.');
+      }
+      if (!context || context.pages().length !== 1) {
+        if (this.browser === browser) await this.disconnect();
+        throw new Error('Expected one explicitly shared Brave page.');
+      }
+      return context;
+    })().finally(() => {
+      if (this.connectingContext?.promise === promise) this.connectingContext = undefined;
+    });
+    this.connectingContext = { key: info.key, promise };
+    return promise;
   }
 
   async disconnect() {
+    this.connectingContext = undefined;
     const browser = this.browser;
     this.browser = undefined; this.key = undefined;
     // For connectOverCDP, close disconnects this client; it does not close Brave.

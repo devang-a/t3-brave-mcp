@@ -184,6 +184,7 @@ export function createCdpRelayConnection(
   };
 
   let runtimeReset                              ;
+  const frameTreeInFlight = new Map();
 
   const pageCommand = (command            )                   => {
     const child = sessions.get(command.sessionId ) === "page" ? undefined : command.sessionId;
@@ -193,15 +194,26 @@ export function createCdpRelayConnection(
     if (command.method === "Runtime.runIfWaitingForDebugger" && child === undefined) {
       return Promise.resolve({});
     }
-    // Playwright asks for this on every page; the host emulates focus only while it is in use.
-    if (command.method === "Emulation.setFocusEmulationEnabled") return Promise.resolve({});
+    // Forward focus emulation to Brave so unfocused/background tabs do not stall Playwright
+    // stability checks (requestAnimationFrame); avoid disabling while peer clients remain attached.
+    if (command.method === "Emulation.setFocusEmulationEnabled") {
+      if (command.params?.enabled === false && target.focusEmulationDisableAllowed && !target.focusEmulationDisableAllowed()) {
+        return Promise.resolve({});
+      }
+      return target.send(command.method, command.params ?? {}, child, owner).catch(() => ({}));
+    }
     // Coordinate Runtime.enable across shared clients when the host provides context caching,
     // so joining clients receive live execution contexts without calling Runtime.disable on peer sessions.
     if (command.method === "Runtime.enable" && child === undefined) {
       if (typeof target.runtimeEnable === "function") {
-        return target.runtimeEnable((method, params) =>
-          send({ method, params, sessionId: command.sessionId }),
-        );
+        const waitFrameTree = frameTreeInFlight.get(command.sessionId);
+        const runEnable = () => {
+          if (closed) return Promise.resolve({});
+          return target.runtimeEnable((method, params) =>
+            send({ method, params, sessionId: command.sessionId }),
+          );
+        };
+        return waitFrameTree ? waitFrameTree.then(runEnable, runEnable) : runEnable();
       }
       runtimeReset ??= target.send("Runtime.disable", {}, undefined, owner).catch(() => undefined);
       return runtimeReset.then(() =>
@@ -229,6 +241,21 @@ export function createCdpRelayConnection(
           ? browserCommand(command)
           : pageCommand(command);
       const route = command.sessionId === undefined ? {} : { sessionId: command.sessionId };
+      let resolveFrameTree;
+      let frameTreePromise;
+      if (command.method === "Page.getFrameTree" && command.sessionId !== undefined) {
+        frameTreePromise = new Promise((resolve) => {
+          resolveFrameTree = resolve;
+        });
+        frameTreeInFlight.set(command.sessionId, frameTreePromise);
+      }
+      const finishFrameTree = () => {
+        if (!resolveFrameTree) return;
+        if (frameTreeInFlight.get(command.sessionId) === frameTreePromise) {
+          frameTreeInFlight.delete(command.sessionId);
+        }
+        resolveFrameTree();
+      };
       // Reply as commands finish so slow commands cannot block later replies.
       void result.then(
         (value) => {
@@ -238,8 +265,9 @@ export function createCdpRelayConnection(
               : undefined;
           send({ id: command.id, result: announce ? {} : (value ?? {}), ...route });
           if (announce) send(announce);
+          finishFrameTree();
         },
-        (cause         ) =>
+        (cause         ) => {
           send({
             id: command.id,
             error: {
@@ -247,7 +275,9 @@ export function createCdpRelayConnection(
               message: cause instanceof Error ? cause.message : String(cause),
             },
             ...route,
-          }),
+          });
+          finishFrameTree();
+        },
       );
     },
     event: (method, params, sessionId) => {
@@ -265,6 +295,9 @@ export function createCdpRelayConnection(
       }
       for (const [id, kind] of sessions)
         if (kind === "page") send({ method, params, sessionId: id });
+    },
+    close: () => {
+      closed = true;
     },
   };
 }
